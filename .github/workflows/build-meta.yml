@@ -1,8 +1,9 @@
 name: Compile, Compress and Push Meta Core
 
 env:
-  MIHOMO_VERSION: v1.19.35
+  MIHOMO_VERSION: v1.19.34
   UPX_VERSION: 5.3.1
+  GOTOOLCHAIN: local
 
 on:
   workflow_dispatch:
@@ -19,7 +20,7 @@ jobs:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}${{ matrix.goarm && format('v{0}', matrix.goarm) || '' }}${{ matrix.gomips && format('-{0}', matrix.gomips) || '' }}
     if: github.ref_type == 'branch'
     runs-on: ubuntu-26.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -51,7 +52,7 @@ jobs:
           check-latest: true
           cache: false
 
-      - name: Prune Tier-1 Protocols (Go AST)
+      - name: Prune Tier-1 & Hysteria v1 Protocols (Go AST)
         run: |
           set -euo pipefail
           TMP_DIR="$(mktemp -d)"
@@ -68,6 +69,7 @@ jobs:
 
           import (
           	"bytes"
+          	"errors"
           	"fmt"
           	"go/ast"
           	"go/format"
@@ -82,7 +84,7 @@ jobs:
           	"strings"
           )
 
-          // openvpn 在 v1.19.30 中直接依赖 wireguard.go 的 newIPStack 与 mipstack，必须随第一梯队联动裁剪
+          // 第一梯队 + Hysteria v1（精确匹配 "hysteria"，不误伤 "hysteria2"）
           var targets = map[string]bool{
           	"shadowquic": true,
           	"zerotier":   true,
@@ -91,8 +93,12 @@ jobs:
           	"mieru":      true,
           	"ssh":        true,
           	"openvpn":    true,
+          	"hysteria":   true,
           }
 
+          // 注意：
+          // 1. 切勿加入 "/listener/hysteria" 或 "/transport/hysteria" 裸子串，以免误杀 hysteria2；
+          // 2. jls-tls 按策略主动保留，不再放入此列表。
           var bannedImportSubstrs = []string{
           	"/listener/shadowquic",
           	"/listener/zerotier",
@@ -109,7 +115,6 @@ jobs:
           	"/transport/ssh",
           	"/transport/openvpn",
           	"github.com/metacubex/jls-quic-go",
-          	"github.com/metacubex/jls-tls",
           	"github.com/metacubex/zerotier-go",
           	"github.com/metacubex/wireguard-go",
           	"github.com/metacubex/amneziawg-go",
@@ -117,6 +122,7 @@ jobs:
           	"github.com/metacubex/connect-ip-go",
           	"github.com/enfein/mieru",
           	"github.com/metacubex/ssh",
+          	"github.com/metacubex/gopacket",
           }
 
           var (
@@ -145,9 +151,14 @@ jobs:
           	return fn.Body.List, nil
           }
 
+          // 精确匹配导入路径边界，避免 "/listener/ssh" 误伤 "/listener/ssh_tunnel" 或 "ssh2"
           func isBannedImport(impPath string) bool {
           	for _, sub := range bannedImportSubstrs {
-          		if strings.Contains(impPath, sub) {
+          		if strings.HasPrefix(sub, "/") {
+          			if strings.HasSuffix(impPath, sub) || strings.Contains(impPath, sub+"/") {
+          				return true
+          			}
+          		} else if impPath == sub || strings.HasPrefix(impPath, sub+"/") {
           			return true
           		}
           	}
@@ -161,6 +172,30 @@ jobs:
           		last = parts[len(parts)-2]
           	}
           	return dotVerRe.ReplaceAllString(last, "")
+          }
+
+          // 提取原文件 package 声明之前的 //go:build 与 // +build 指令行，防止 AST 重写时丢失
+          func extractBuildHeader(src []byte) string {
+          	var lines []string
+          	for _, rawLine := range strings.Split(string(src), "\n") {
+          		line := strings.TrimRight(rawLine, "\r")
+          		trimmed := strings.TrimSpace(line)
+          		if strings.HasPrefix(trimmed, "package ") {
+          			break
+          		}
+          		if strings.HasPrefix(trimmed, "//go:build ") || strings.HasPrefix(trimmed, "// +build ") {
+          			lines = append(lines, trimmed)
+          		}
+          	}
+          	return strings.Join(lines, "\n")
+          }
+
+          func endsWithFallthrough(cc *ast.CaseClause) bool {
+          	if len(cc.Body) == 0 {
+          		return false
+          	}
+          	br, ok := cc.Body[len(cc.Body)-1].(*ast.BranchStmt)
+          	return ok && br.Tok == token.FALLTHROUGH
           }
 
           func pruneUnusedImports(file *ast.File) {
@@ -213,8 +248,14 @@ jobs:
           }
 
           func rewriteSwitchFile(path, mode string) ([]string, error) {
+          	origSrc, err := os.ReadFile(path)
+          	if err != nil {
+          		return nil, err
+          	}
+          	buildHeader := extractBuildHeader(origSrc)
+
           	fset := token.NewFileSet()
-          	file, err := parser.ParseFile(fset, path, nil, 0)
+          	file, err := parser.ParseFile(fset, path, origSrc, 0)
           	if err != nil {
           		return nil, err
           	}
@@ -232,7 +273,7 @@ jobs:
           		}
 
           		newList := make([]ast.Stmt, 0, len(sw.Body.List))
-          		for _, stmt := range sw.Body.List {
+          		for i, stmt := range sw.Body.List {
           			cc, ok := stmt.(*ast.CaseClause)
           			if !ok || len(cc.List) == 0 {
           				newList = append(newList, stmt)
@@ -255,6 +296,14 @@ jobs:
           			if len(hitExprs) == 0 {
           				newList = append(newList, cc)
           				continue
+          			}
+
+          			// 防止 delete 模式删除分支后，前置分支的 fallthrough 静默穿透至无关分支
+          			if mode == "delete" && len(keepExprs) == 0 && i > 0 {
+          				if prev, ok := sw.Body.List[i-1].(*ast.CaseClause); ok && endsWithFallthrough(prev) {
+          					parseErr = fmt.Errorf("上一分支包含 fallthrough，拒绝静默删除目标分支 %v", hitExprs)
+          					return false
+          				}
           			}
 
           			if len(keepExprs) > 0 {
@@ -292,13 +341,24 @@ jobs:
           		return nil, nil
           	}
 
+          	// 若待改写文件包含 //go:embed，中止以避免 parser.ParseFile(mode=0) 静默剥离嵌入指令
+          	if bytes.Contains(origSrc, []byte("//go:embed")) {
+          		return nil, fmt.Errorf("文件包含 //go:embed 指令，已拒绝无注释模式重写")
+          	}
+
           	pruneUnusedImports(file)
 
           	var buf bytes.Buffer
           	if err := format.Node(&buf, fset, file); err != nil {
           		return nil, err
           	}
-          	formatted, err := format.Source(buf.Bytes())
+
+          	outBytes := buf.Bytes()
+          	if buildHeader != "" {
+          		outBytes = append([]byte(buildHeader+"\n\n"), outBytes...)
+          	}
+
+          	formatted, err := format.Source(outBytes)
           	if err != nil {
           		return nil, err
           	}
@@ -358,7 +418,23 @@ jobs:
           	}
           	fmt.Println("已重定向出站协议:", outbounds)
 
-          	// 2. 清理 listener/ 下对应的入站解析分支（如 mieru、shadowquic）
+          	// 打印未在 parser.go 中命中的目标，便于后续小版本跟进时核查是否更名或已移除
+          	matchedSet := make(map[string]bool, len(outbounds))
+          	for _, name := range outbounds {
+          		matchedSet[name] = true
+          	}
+          	var unmatched []string
+          	for t := range targets {
+          		if !matchedSet[t] {
+          			unmatched = append(unmatched, t)
+          		}
+          	}
+          	if len(unmatched) > 0 {
+          		sort.Strings(unmatched)
+          		fmt.Println("WARN: 以下目标未在 adapter/parser.go 中匹配到分支:", unmatched)
+          	}
+
+          	// 2. 清理 listener/ 下对应的入站解析分支
           	var inboundLogs []string
           	listenerRoot := filepath.Join(repoDir, "listener")
           	err = filepath.WalkDir(listenerRoot, func(path string, d fs.DirEntry, walkErr error) error {
@@ -390,7 +466,11 @@ jobs:
           		dir := filepath.Join(repoDir, sub)
           		entries, err := os.ReadDir(dir)
           		if err != nil {
-          			continue
+          			if errors.Is(err, os.ErrNotExist) {
+          				continue
+          			}
+          			fmt.Fprintf(os.Stderr, "read dir %s failed: %v\n", dir, err)
+          			os.Exit(1)
           		}
           		for _, entry := range entries {
           			if entry.IsDir() || !matchesTargetFile(entry.Name()) {
@@ -424,7 +504,7 @@ jobs:
           trap 'rm -rf "${TMP_DIR}"' EXIT
           ARCHIVE="${TMP_DIR}/upx-${UPX_VERSION}-amd64_linux.tar.xz"
 
-          curl -fsSL --retry 3 --retry-all-errors \
+          curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 --retry-delay 2 --retry-connrefused \
             "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-amd64_linux.tar.xz" \
             -o "${ARCHIVE}"
           echo "${UPX_SHA256}  ${ARCHIVE}" | sha256sum -c -
@@ -445,7 +525,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 1. 确定架构后缀名称
+          # 1. 确定架构后缀名称与独立输出目录（避免与仓库内同名文件/目录冲突）
           ARCH_SUFFIX="${GOOS}-${GOARCH}"
           if [ -n "${GOARM:-}" ]; then
             ARCH_SUFFIX="${ARCH_SUFFIX}v${GOARM}"
@@ -453,56 +533,68 @@ jobs:
             ARCH_SUFFIX="${ARCH_SUFFIX}-${GOMIPS}"
           fi
 
-          echo "Go 版本: $(go version)"
-          echo "正在编译架构: ${ARCH_SUFFIX}"
+          OUT_DIR="$(mktemp -d)"
+          trap 'rm -rf "${OUT_DIR}"' EXIT
 
-          # 2. 核验第一梯队重型依赖是否已彻底脱离依赖图
-          BANNED_RE='jls-quic-go|jls-tls|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|mipstack|enfein/mieru|metacubex/ssh'
-          REMAINING=$(go list -deps . | grep -E "${BANNED_RE}" || true)
+          BUILD_TAGS="no_easytier"
+          echo "Go 版本: $(go version) (GOTOOLCHAIN=${GOTOOLCHAIN:-default})"
+          echo "正在编译架构: ${ARCH_SUFFIX} (tags: ${BUILD_TAGS})"
+
+          # 2. 防误伤断言：确认 Hysteria2 实现文件与 case 分支均完整保留
+          test -f adapter/outbound/hysteria2.go || { echo "::error::adapter/outbound/hysteria2.go 缺失，已中止"; exit 1; }
+          grep -Eq '^[[:space:]]*case[[:space:]].*"hysteria2"' adapter/parser.go || { echo "::error::adapter/parser.go 中未检测到 hysteria2 case 分支，已中止"; exit 1; }
+
+          # 3. 硬门槛核验：第一梯队、EasyTier/wazero 与 gopacket 必须彻底脱离依赖图
+          BANNED_RE='jls-quic-go|zerotier-go|wireguard-go|amneziawg-go|sing-wireguard|connect-ip-go|enfein/mieru|metacubex/ssh|easytier/easytier|metacubex/wazero|metacubex/gopacket'
+          DEPS_LIST="$(go list -deps -tags "${BUILD_TAGS}" .)"
+          REMAINING="$(printf '%s\n' "${DEPS_LIST}" | grep -E "${BANNED_RE}" || true)"
           if [ -n "${REMAINING}" ]; then
-            echo "::warning::仍检测到残留的重型依赖:"
+            echo "::error::检测到残留的禁用重型依赖，已阻断构建:"
             echo "${REMAINING}"
-            go list -deps -f '{{.ImportPath}} -> {{.Imports}}' . | grep -E "${BANNED_RE}" || true
-          else
-            echo "依赖核验通过：已彻底剔除全部第一梯队重型依赖。"
+            DEPS_DETAIL="$(go list -deps -tags "${BUILD_TAGS}" -f '{{.ImportPath}} -> {{.Imports}}' .)"
+            printf '%s\n' "${DEPS_DETAIL}" | grep -E "${BANNED_RE}" || true
+            exit 1
           fi
+          echo "依赖核验通过：已彻底剔除第一梯队重型依赖、easytier/wazero 与 gopacket。"
 
-          # 3. 编译二进制文件（Go 1.22 + 默认内联性能 + 不含 with_gvisor + 第一梯队已裁剪）
-          go build -trimpath \
+          # 4. 编译二进制文件（锁死 Go 1.22 + 默认内联性能 + no_easytier + 不含 with_gvisor + 第一梯队与 Hysteria v1 已裁剪）
+          go build -trimpath -tags "${BUILD_TAGS}" \
             -ldflags="-s -w -buildid= -X github.com/metacubex/mihomo/constant.Version=${MIHOMO_VERSION}" \
-            -o clash.raw .
+            -o "${OUT_DIR}/clash.raw" .
 
-          RAW_SIZE=$(du -h clash.raw | cut -f1)
-          echo "编译完成，原始体积: ${RAW_SIZE} ($(stat -c%s clash.raw) bytes)，开始执行 UPX 极限压缩..."
+          RAW_BYTES="$(stat -c%s "${OUT_DIR}/clash.raw")"
+          RAW_SIZE="$(numfmt --to=iec-i --suffix=B "${RAW_BYTES}")"
+          echo "编译完成，原始体积: ${RAW_SIZE} (${RAW_BYTES} bytes)，开始执行 UPX 极限压缩..."
 
-          # 4. UPX 5.3.1 极限压缩（独立输出文件 + 超时强杀兜底 + 实际命中策略记录）
-          rm -f clash.upx
-          if timeout -k 10 480 upx --best --lzma --all-filters -o clash.upx clash.raw; then
+          # 5. UPX 5.3.1 极限压缩（独立输出目录 + 分级超时兜底 + 实际命中策略记录）
+          if timeout -k 10 480 upx --best --lzma --all-filters -o "${OUT_DIR}/clash.upx" "${OUT_DIR}/clash.raw"; then
             PACK_MODE="lzma+all-filters"
           else
-            rm -f clash.upx
-            if upx --best --lzma -o clash.upx clash.raw; then
+            rm -f "${OUT_DIR}/clash.upx"
+            if timeout -k 10 300 upx --best --lzma -o "${OUT_DIR}/clash.upx" "${OUT_DIR}/clash.raw"; then
               PACK_MODE="lzma"
             else
-              rm -f clash.upx
-              upx --best -o clash.upx clash.raw
+              rm -f "${OUT_DIR}/clash.upx"
+              timeout -k 10 180 upx --best -o "${OUT_DIR}/clash.upx" "${OUT_DIR}/clash.raw"
               PACK_MODE="nrv-best"
             fi
           fi
-          mv -f clash.upx clash
-          rm -f clash.raw
-          upx -t clash
+          mv -f "${OUT_DIR}/clash.upx" "${OUT_DIR}/clash"
+          rm -f "${OUT_DIR}/clash.raw"
+          upx -t "${OUT_DIR}/clash"
 
           # 原生架构直接验证加壳后可执行
           if [ "${GOOS}" = "linux" ] && [ "${GOARCH}" = "amd64" ]; then
-            ./clash -v
+            "${OUT_DIR}/clash" -v
           fi
 
-          # 5. ustar 兼容格式 + 最高级别确定性 gzip 打包为 tar.gz
+          # 6. ustar 兼容格式 + 最高级别确定性 gzip 打包为 tar.gz
           TAR_NAME="clash-${ARCH_SUFFIX}.tar.gz"
-          tar --format=ustar --owner=0 --group=0 --numeric-owner --mode='0755' --mtime='@0' -cf - clash | gzip -9n > "${TAR_NAME}"
+          tar --format=ustar --owner=0 --group=0 --numeric-owner --mode='0755' --mtime='@0' -C "${OUT_DIR}" -cf - clash | gzip -9n > "${TAR_NAME}"
 
-          echo "压缩策略: ${PACK_MODE} | 原始 ${RAW_SIZE} -> UPX $(du -h clash | cut -f1) ($(stat -c%s clash) bytes) -> tar.gz $(du -h "${TAR_NAME}" | cut -f1) ($(stat -c%s "${TAR_NAME}") bytes)"
+          UPX_BYTES="$(stat -c%s "${OUT_DIR}/clash")"
+          TAR_BYTES="$(stat -c%s "${TAR_NAME}")"
+          echo "压缩策略: ${PACK_MODE} | 原始 ${RAW_SIZE} (${RAW_BYTES} B) -> UPX $(numfmt --to=iec-i --suffix=B "${UPX_BYTES}") (${UPX_BYTES} B) -> tar.gz $(numfmt --to=iec-i --suffix=B "${TAR_BYTES}") (${TAR_BYTES} B)"
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v7
@@ -525,42 +617,56 @@ jobs:
       - name: Checkout Current Repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.ref_name }}
+          ref: ${{ github.ref }}
 
-      - name: Prepare Target Directory
-        run: |
-          set -euo pipefail
-          mkdir -p mihomo
-          rm -f mihomo/clash-*.tar.gz
-
-      - name: Download Built Binaries
+      - name: Download Built Binaries to Staging
         uses: actions/download-artifact@v8
         with:
           pattern: core-*
-          path: mihomo/
+          path: .artifact_staging/
           merge-multiple: true
 
-      - name: Commit and Push
+      - name: Verify, Replace, Commit and Push
         run: |
           set -euo pipefail
+          STAGE_DIR=".artifact_staging"
+          trap 'rm -rf "${STAGE_DIR}"' EXIT
 
           if [ "${GITHUB_REF_TYPE}" != "branch" ]; then
             echo "当前触发引用 (${GITHUB_REF}) 非分支，拒绝推送。"
             exit 1
           fi
 
-          for f in clash-linux-amd64.tar.gz clash-linux-arm64.tar.gz clash-linux-armv7.tar.gz clash-linux-mipsle-softfloat.tar.gz; do
-            test -s "mihomo/${f}" || { echo "缺失或空文件: mihomo/${f}"; exit 1; }
+          FILES=(
+            clash-linux-amd64.tar.gz
+            clash-linux-arm64.tar.gz
+            clash-linux-armv7.tar.gz
+            clash-linux-mipsle-softfloat.tar.gz
+          )
+
+          # 先在暂存区完成非空、gzip 完整性与归档条目核验，通过后再覆盖目标目录
+          for f in "${FILES[@]}"; do
+            test -s "${STAGE_DIR}/${f}" || { echo "缺失或空文件: ${STAGE_DIR}/${f}"; exit 1; }
+            gzip -t "${STAGE_DIR}/${f}"
+            [ "$(tar -tzf "${STAGE_DIR}/${f}")" = "clash" ] || { echo "压缩包内容异常: ${f}"; exit 1; }
           done
 
-          ls -lh mihomo/
+          mkdir -p mihomo
+          for f in "${FILES[@]}"; do
+            cp -f "${STAGE_DIR}/${f}" "mihomo/${f}"
+          done
+          rm -rf "${STAGE_DIR}"
+
+          ls -lh "${FILES[@]/#/mihomo/}"
+          sha256sum "${FILES[@]/#/mihomo/}"
+
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add -A mihomo/
+          git add -- "${FILES[@]/#/mihomo/}"
 
           if git diff --cached --quiet; then
             echo "No changes to commit"
           else
-            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Tier1-Pruned)"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
+            git commit -m "Auto-update Mihomo Core ${MIHOMO_VERSION} (Go 1.22 + UPX 5.3.1 + Tier1+Hy1-Pruned + no_easytier)"
+            git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
           fi
