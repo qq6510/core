@@ -1496,7 +1496,12 @@ jobs:
             go list -tags no_easytier -deps -f '{{.ImportPath}} => {{join .Imports " "}}' . \
               | awk -v re="$BANNED_RE" '{
                   split($0, a, " => ");
-                  if (a[1] !~ re && a[2] ~ re) print a[1] " => " a[2];
+                  if (a[1] !~ re) {
+                    n = split(a[2], imps, " ");
+                    for (i = 1; i <= n; i++) {
+                      if (imps[i] ~ re) print a[1] " => " imps[i];
+                    }
+                  }
                 }' || true
             exit 1
           fi
@@ -1682,7 +1687,7 @@ jobs:
           git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
 
   push_to_crash:
-    if: github.ref_type == 'branch'
+    if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-26.04
     timeout-minutes: 10
