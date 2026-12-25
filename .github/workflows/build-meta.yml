@@ -1680,3 +1680,77 @@ jobs:
 
           git commit -m "chore(mihomo): update pruned cores to ${MIHOMO_VERSION}"
           git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+  push_to_crash:
+    if: github.ref_type == 'branch'
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout qq6510/Crash (main)
+        uses: actions/checkout@v7
+        with:
+          repository: qq6510/Crash
+          ref: main
+          token: ${{ secrets.CRASH_REPO_TOKEN }}
+          fetch-depth: 1
+
+      - name: Download All Artifacts to Staging
+        uses: actions/download-artifact@v8
+        with:
+          pattern: core-*
+          path: .artifact_staging
+          merge-multiple: true
+
+      - name: Verify, Replace bin/meta/ and Push
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'rm -rf .artifact_staging' EXIT
+
+          FILES=(
+            "clash-linux-amd64.tar.gz"
+            "clash-linux-arm64.tar.gz"
+            "clash-linux-armv7.tar.gz"
+            "clash-linux-mipsle-softfloat.tar.gz"
+          )
+
+          echo "=== 1. Verify Staging Archives ==="
+          for f in "${FILES[@]}"; do
+            p=".artifact_staging/$f"
+            test -s "$p" || { echo "FATAL: missing or empty $p"; exit 1; }
+            gzip -t "$p"
+            entries=$(tar -tzf "$p")
+            if [ "$entries" != "clash" ]; then
+              echo "FATAL: unexpected tar entries in $p: [$entries]"
+              exit 1
+            fi
+          done
+          echo "All 4 staging archives verified."
+
+          echo "=== 2. Replace bin/meta/ Artifacts ==="
+          mkdir -p bin/meta
+          STAGE_PATHS=()
+          for f in "${FILES[@]}"; do
+            mv -f ".artifact_staging/$f" "bin/meta/$f"
+            STAGE_PATHS+=("bin/meta/$f")
+          done
+          rm -rf .artifact_staging
+
+          ls -lh "${STAGE_PATHS[@]}"
+          sha256sum "${STAGE_PATHS[@]}"
+
+          echo "=== 3. Commit and Push to qq6510/Crash ==="
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- "${STAGE_PATHS[@]}"
+          if git diff --cached --quiet; then
+            echo "No artifact changes detected in qq6510/Crash; skipping commit and push."
+            exit 0
+          fi
+
+          git commit -m "chore(meta): update pruned mihomo cores to ${MIHOMO_VERSION}"
+          git push origin "HEAD:refs/heads/main"
