@@ -1680,6 +1680,7 @@ jobs:
 
           git commit -m "chore(mihomo): update pruned cores to ${MIHOMO_VERSION}"
           git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+
   push_to_crash:
     if: github.ref_type == 'branch'
     needs: build
@@ -1741,6 +1742,21 @@ jobs:
 
           ls -lh "${STAGE_PATHS[@]}"
           sha256sum "${STAGE_PATHS[@]}"
+
+          echo "=== 2b. Sync bin/version (meta_v) ==="
+          if [ -f "bin/version" ] && grep -q '^meta_v=' bin/version; then
+            CURRENT_META_V=$(grep -m1 '^meta_v=' bin/version | cut -d'=' -f2- | tr -d '\r')
+            if [[ "$CURRENT_META_V" == v* ]]; then
+              TARGET_META_V="${MIHOMO_VERSION}"
+            else
+              TARGET_META_V="${MIHOMO_VERSION#v}"
+            fi
+            sed -i -E "s|^meta_v=.*|meta_v=${TARGET_META_V}|" bin/version
+            STAGE_PATHS+=("bin/version")
+            echo "Updated bin/version: meta_v=${CURRENT_META_V} -> ${TARGET_META_V}"
+          else
+            echo "WARN: bin/version or meta_v= line not found; skipped version sync."
+          fi
 
           echo "=== 3. Commit and Push to qq6510/Crash ==="
           git config user.name "github-actions[bot]"
